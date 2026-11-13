@@ -760,8 +760,13 @@ def UpmemRegisterTileLoopsPass
            "Smallest unroll factor for an innermost loop longer than max-unroll">,
     Option<"maxUnroll", "max-unroll", "unsigned", "16",
            "Largest unroll factor; a loop this short or shorter is fully unrolled">,
-    Option<"maxBodyOps", "max-body-ops", "unsigned", "1024",
-           "Bound on the unrolled innermost body, in ops">,
+    Option<"maxBodyOps", "max-body-ops", "unsigned", "1600",
+           "Bound on the unrolled innermost body, in ops. 1600 fully unrolls "
+           "the 64-trip multiply-accumulates of the single-op kernels "
+           "(about 11.5 KB of the DPU's 24 KB IRAM, 0.6-2.5% fewer cycles than "
+           "four trips of 16) and stops short of GEVA 256 MB's elementwise "
+           "body, whose 32-bit multiplies are runtime calls: allowed at "
+           "2048, it took 23.7 KB">,
   ];
 }
 
