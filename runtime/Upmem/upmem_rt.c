@@ -497,6 +497,23 @@ static int rt_cache_enabled(void) {
   return enabled;
 }
 
+/// UPMEM_RT_RESIDENT_INPUTS=1 (with the cache): every host-to-DPU transfer
+/// is kept resident like a static one, the per-call inputs included, so that
+/// after the first call a call moves its outputs only. This is how ATiM's and
+/// PrIM's harnesses time a kernel -- the inputs uploaded once, before the
+/// timed loop -- and what the single-op numbers under their convention are
+/// measured with. A call that still moved its inputs would not only time
+/// them: they slow the gather after them too (a 64 MB gather from 2048 DPUs
+/// takes 5.4-5.6 ms after two 64 MB input scatters, 4.9-5.0 ms without).
+static int rt_resident_inputs_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *v = getenv("UPMEM_RT_RESIDENT_INPUTS");
+    enabled = v && v[0] && strcmp(v, "0") != 0;
+  }
+  return enabled;
+}
+
 /// The cache flag for the other runtime translation units (the static-repack
 /// skip in memref_rt.cpp lives outside this file).
 int upmemrt_cache_enabled(void) { return rt_cache_enabled(); }
@@ -569,7 +586,10 @@ static int rt_transfer_resident(struct dpu_set_t *set, const char *tag,
   rt_cache_entry *e = rt_entry_of(set);
   if (!e)
     return 0;
-  const int isStatic = tag && strncmp(tag, "static:", 7) == 0;
+  // Every caller is a host-to-DPU transfer, so with resident inputs every
+  // one of them is kept like a static transfer.
+  const int isStatic = (tag && strncmp(tag, "static:", 7) == 0) ||
+                       (tag && rt_resident_inputs_enabled());
   for (rt_xfer_record *r = e->xfers; r; r = r->next) {
     if (symbol && strncmp(r->symbol, symbol, sizeof(r->symbol)) == 0 &&
         r->symbol_offset == symbol_offset &&
