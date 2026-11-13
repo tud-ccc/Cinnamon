@@ -438,30 +438,30 @@ def amortizable_transfer_bytes(
     return 0.0
 
 
-def _charged_array_scatter(df: pd.DataFrame) -> pd.DataFrame:
-    """The scatter rows of array operands that _amortizable_index leaves
-    charged: what our convention prices but a harness that lifts every array
-    operand out of its timed region (ATiM's, PrIM's) does not. Broadcast rows
-    are not array operands -- ATiM charges its scalars -- so they stay
-    charged under both conventions and out of this set."""
+def _charged_input_scatter(df: pd.DataFrame) -> pd.DataFrame:
+    """The scatter rows of input operands that _amortizable_index leaves
+    charged: what our convention prices but a harness that uploads every
+    input before its timed region (ATiM's, PrIM's) does not. That includes
+    the broadcast scalars: ATiM uploads GEVA's alpha and beta with A and B,
+    and times no host-to-DPU transfer at all."""
     if "kind" not in df.columns:
         return df.iloc[0:0]
-    arrays = df[df["kind"] == "array"]
-    return arrays.drop(index=_amortizable_index(df), errors="ignore")
+    inputs = df[df["kind"].isin(["array", "broadcast"])]
+    return inputs.drop(index=_amortizable_index(df), errors="ignore")
 
 
-def charged_array_scatter_ms(
+def charged_input_scatter_ms(
     output_dir: Union[pathlib.Path, RunResult], drop_first: bool = False
 ) -> float:
-    """Median per-iteration ms of _charged_array_scatter in scatter.csv, 0.0
-    when every array scatter is already amortized. This is the term the
+    """Median per-iteration ms of _charged_input_scatter in scatter.csv, 0.0
+    when every input scatter is already amortized. This is the term the
     assemble layer moves between the two timing conventions on the
     benchmarks where they disagree."""
     for t, df in _tables(output_dir):
         if t != "scatter":
             continue
         df = _iters(df, drop_first)
-        rows = _charged_array_scatter(df)
+        rows = _charged_input_scatter(df)
         if rows.empty:
             return 0.0
         series = rows.groupby("iteration")["elapsed_ns"].sum()
@@ -470,17 +470,17 @@ def charged_array_scatter_ms(
     return 0.0
 
 
-def charged_array_scatter_bytes(
+def charged_input_scatter_bytes(
     output_dir: Union[pathlib.Path, RunResult], drop_first: bool = False
 ) -> float:
-    """Median per-iteration wire bytes of _charged_array_scatter in
+    """Median per-iteration wire bytes of _charged_input_scatter in
     scatter.csv, counted like amortizable_bytes (per DPU reached), so the
     two compose into one excluded-bytes figure."""
     for t, df in _tables(output_dir):
         if t != "scatter":
             continue
         df = _iters(df, drop_first)
-        rows = _charged_array_scatter(df)
+        rows = _charged_input_scatter(df)
         if rows.empty:
             return 0.0
         wire = rows["bytes_per_dpu"] * rows["num_dpus"] * rows["num_blocks"]
