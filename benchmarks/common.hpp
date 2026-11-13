@@ -115,6 +115,34 @@ inline std::vector<DTY> random_vector(size_t n) {
   });
 }
 
+/// BENCH_COLD_CACHE=1: the host's last-level cache is evicted before every
+/// call, outside the timed region. Every harness repeats its call on the
+/// same buffers, so part of a buffer up to a few times the cache's size
+/// survives from one call to the next, and the transfer into or out of it
+/// runs faster than DRAM allows: a 64 MB gather from 2048 DPUs at 13.8 GB/s
+/// as is, 10.6-11.5 GB/s with the cache evicted, like a 256 MB one at any
+/// rate. The single-op CPU baseline is timed cold, so the device side is
+/// too; the models and multi-operator programs leave it off, their steady
+/// state being warm by nature.
+inline bool cold_cache_enabled() {
+  const char *v = getenv("BENCH_COLD_CACHE");
+  return v && *v && strcmp(v, "0");
+}
+
+/// Write well past the last-level cache (44 MB per socket here), from
+/// pages on every node, so that nothing a call touched is still cached.
+inline void evict_host_cache() {
+  static const size_t bytes = 256u << 20;
+  static char *junk = [] {
+    char *p = (char *)(numa_available() < 0 ? malloc(bytes)
+                                            : numa_alloc_interleaved(bytes));
+    assert(p && "failed to allocate the cache-eviction buffer");
+    return p;
+  }();
+  static unsigned char fill = 0;
+  memset(junk, ++fill, bytes);
+}
+
 /// Zero-initialised output buffer. Every driver's gather target must be
 /// allocated through this.
 inline std::vector<DTY> output_vector(size_t n) {
@@ -378,7 +406,10 @@ template <class Op> int run(int argc, char **argv) {
   fflush(stdout);
 
   std::vector<uint64_t> elapsed_ns(iters);
+  const bool cold = cold_cache_enabled();
   for (int iter = 0; iter < iters; iter++) {
+    if (cold)
+      evict_host_cache();
     upmemrt_start_stat_collection(iter);
     uint64_t t0 = now_ns();
     op.run();
