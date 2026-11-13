@@ -275,12 +275,24 @@ static SimCost costOfOpCb(Operation &op, bool annotate, const WaitForCostFn &cb,
             auto hier = llvm::cast<DeviceHierarchyType>(
                 xferOp.getHierarchy().getType());
             int numDpus = hier.getNumDpus();
+            int64_t bytes = xferOp.getDpuBufferSizeInBytes();
+            // A scalar broadcast into a WRAM (__host) symbol, which
+            // --upmem-specialize-transfers makes of one the kernel only
+            // reads: measured on 64 to 2048 DPUs (dpu_broadcast_to of one
+            // scalar, median of 21), within 6% of 11.85 us + 35.47 ns per
+            // DPU, 0.38-0.59 of the same broadcast into MRAM.
+            if (bytes <= 8)
+              if (auto program = xferOp.getDpuProgram())
+                if (auto alloc = llvm::dyn_cast_or_null<StaticAllocOp>(
+                        SymbolTable::lookupSymbolIn(
+                            program, xferOp.getDpuBufRefAttr().getAttr()));
+                    alloc && alloc.isWram())
+                  return scatterCost(xferOp, (11.85 + 0.03547 * numDpus) / 1e3,
+                                     "broadcast");
             // Same size is sent to every DPU; model it like a scatter of
             // that buffer's full size.
-            return scatterCost(xferOp,
-                               upmem_cm::broadcastCostMs(
-                                   numDpus, xferOp.getDpuBufferSizeInBytes()),
-                               "broadcast");
+            return scatterCost(
+                xferOp, upmem_cm::broadcastCostMs(numDpus, bytes), "broadcast");
           })
           .Case<LocalTransferOp>([](auto xferOp) {
             auto srcTy = llvm::cast<MemRefType>(xferOp.getSource().getType());

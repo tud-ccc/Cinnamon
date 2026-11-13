@@ -10,7 +10,10 @@
 #include <cinm-mlir/Dialect/UPMEM/Transforms/Passes.h>
 #include <cinm-mlir/Utils/CinmUtils.h>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/TypeSwitch.h>
+#include <mlir/Dialect/Affine/IR/AffineOps.h>
 #include <mlir/Dialect/MemRef/IR/MemRef.h>
 #include <mlir/IR/BuiltinTypes.h>
 #include <mlir/IR/PatternMatch.h>
@@ -288,6 +291,57 @@ struct CollapseBlocksToOneRun : OpRewritePattern<BlockOp> {
 
 } // namespace
 
+/// Move a broadcast scalar from MRAM into WRAM, where the kernel loads it
+/// directly.
+///
+/// `alloc` qualifies when it is a named MRAM buffer of at most one DMA
+/// granule, written from the host by broadcasts only, and read in the kernel
+/// only whole, by `local_transfer`s into private WRAM copies that are only
+/// loaded from. It then becomes a `__host` WRAM symbol the broadcasts write
+/// instead, and the copies' loads read it: the per-tasklet DMA and the copy
+/// go, and the broadcast itself is cheaper -- on 2048 DPUs, 84 us into WRAM
+/// against 151 us into MRAM.
+LogicalResult promoteBroadcastScalar(upmem::StaticAllocOp alloc,
+                                     ArrayRef<upmem::BroadcastOp> writers,
+                                     bool otherHostUses) {
+  constexpr int64_t kGranuleBytes = 8;
+  MemRefType type = alloc.getBuffer().getType();
+  if (alloc.isWram() || !alloc.getSymName() || alloc.getNumSlots() > 1 ||
+      !type.hasStaticShape() || otherHostUses || writers.empty())
+    return failure();
+  int64_t bytes = type.getNumElements() * type.getElementTypeBitWidth() / 8;
+  if (bytes == 0 || bytes > kGranuleBytes)
+    return failure();
+
+  SmallVector<std::pair<upmem::LocalTransferOp, memref::AllocaOp>> copies;
+  for (Operation *user : alloc.getBuffer().getUsers()) {
+    auto transfer = dyn_cast<upmem::LocalTransferOp>(user);
+    if (!transfer || transfer.getSource() != alloc.getBuffer())
+      return failure();
+    auto copy = transfer.getTarget().getDefiningOp<memref::AllocaOp>();
+    if (!copy || copy.getType().getShape() != type.getShape() ||
+        copy.getType().getElementType() != type.getElementType())
+      return failure();
+    for (Operation *copyUser : copy->getUsers())
+      if (copyUser != transfer &&
+          !isa<memref::LoadOp, affine::AffineLoadOp>(copyUser))
+        return failure();
+    copies.push_back({transfer, copy});
+  }
+
+  MLIRContext *ctx = alloc.getContext();
+  auto wram = upmem::DpuMemSpaceAttr::get(ctx, upmem::DpuMemSpace::WRAM);
+  alloc.setMemSpaceAttr(wram);
+  alloc.getBuffer().setType(MemRefType::get(
+      type.getShape(), type.getElementType(), type.getLayout(), wram));
+  for (auto [transfer, copy] : copies) {
+    transfer.erase();
+    copy.getResult().replaceAllUsesWith(alloc.getBuffer());
+    copy.erase();
+  }
+  return success();
+}
+
 struct UpmemSpecializeTransfersPass
     : public upmem::impl::UpmemSpecializeTransfersPassBase<
           UpmemSpecializeTransfersPass> {
@@ -308,6 +362,31 @@ struct UpmemSpecializeTransfersPass
 
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       return signalPassFailure();
+
+    // Which host ops write or read each named DPU buffer: a scalar moves to
+    // WRAM only when broadcasts are all that touch it from the host.
+    llvm::DenseMap<Operation *, SmallVector<upmem::BroadcastOp>> broadcasts;
+    llvm::DenseSet<Operation *> otherHostUses;
+    getOperation()->walk([&](Operation *op) {
+      auto note = [&](auto transfer) {
+        if (upmem::StaticAllocOp alloc = getTargetBuffer(transfer)) {
+          if constexpr (std::is_same_v<decltype(transfer), upmem::BroadcastOp>)
+            broadcasts[alloc].push_back(transfer);
+          else
+            otherHostUses.insert(alloc);
+        }
+      };
+      llvm::TypeSwitch<Operation *>(op)
+          .Case<upmem::BroadcastOp, upmem::ScatterOnArrayOp,
+                upmem::ScatterBlocksOp, upmem::GatherFromArrayOp,
+                upmem::GatherBlocksOp>(note);
+    });
+    SmallVector<upmem::StaticAllocOp> allocs;
+    getOperation()->walk(
+        [&](upmem::StaticAllocOp alloc) { allocs.push_back(alloc); });
+    for (upmem::StaticAllocOp alloc : allocs)
+      (void)promoteBroadcastScalar(alloc, broadcasts.lookup(alloc),
+                                   otherHostUses.contains(alloc));
 
     if (useSgXferCodegen)
       return;

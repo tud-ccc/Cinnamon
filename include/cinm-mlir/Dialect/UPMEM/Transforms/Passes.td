@@ -833,6 +833,13 @@ def UpmemSpecializeTransfersPass
 
     Gathers are never narrowed to a broadcast: two DPUs writing one host
     region is a race, not a broadcast.
+
+    Then a broadcast scalar moves from MRAM to WRAM: a named MRAM buffer of
+    at most 8 bytes that only broadcasts write from the host, and that the
+    kernel only copies whole into private WRAM buffers it then only loads
+    from, becomes a `__host` WRAM symbol the kernel loads directly. The
+    per-tasklet DMA and copy go away, and the broadcast itself is cheaper:
+    on 2048 DPUs, 84 us into WRAM against 151 us into MRAM.
   }];
   let options = [
     Option<"useSgXferCodegen", "use-sg-xfer-codegen", "bool", "true",

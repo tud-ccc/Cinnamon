@@ -165,3 +165,92 @@ module {
     }
   }
 }
+
+// -----
+
+// A scalar only broadcasts write, which the kernel copies whole into a WRAM
+// buffer it only loads from: it moves to WRAM, where the kernel loads it
+// directly, and the copy goes.
+
+// CHECK-LABEL: func.func @scalar_to_wram
+// CHECK: upmem.broadcast %arg0 onto @alpha
+// CHECK: upmem.dpu_program @program
+// CHECK: %[[A:.*]] = upmem.static_alloc @alpha(wram) noinit : memref<i32, #upmem.wram>
+// CHECK-NOT: upmem.local_transfer
+// CHECK-NOT: memref.alloca
+// CHECK: memref.load %[[A]][]
+module {
+  func.func @scalar_to_wram(%arg0: memref<i32>) {
+    %1 = upmem.alloc_dpus : !upmem.hierarchy<64x4>
+    upmem.load_program @dpu_kernels::@program on %1 : !upmem.hierarchy<64x4>
+    upmem.broadcast %arg0 onto @alpha of %1 : memref<i32> onto !upmem.hierarchy<64x4>
+    return
+  }
+  module @dpu_kernels {
+    upmem.dpu_program @program() tasklets(4) {
+      %out = upmem.static_alloc @out(mram) noinit : memref<4x2xi32, #upmem.mram>
+      %alpha = upmem.static_alloc @alpha(mram) noinit : memref<i32, #upmem.mram>
+      %copy = memref.alloca() : memref<i32, #upmem.wram>
+      upmem.local_transfer %alpha into %copy : memref<i32, #upmem.mram> to memref<i32, #upmem.wram>
+      %v = memref.load %copy[] : memref<i32, #upmem.wram>
+      %w = memref.alloca() : memref<2xi32, #upmem.wram>
+      %c0 = arith.constant 0 : index
+      memref.store %v, %w[%c0] : memref<2xi32, #upmem.wram>
+      upmem.return
+    }
+  }
+}
+
+// -----
+
+// The kernel writes its copy of the scalar, so the copy is not one view of a
+// shared value: the scalar stays in MRAM.
+
+// CHECK-LABEL: func.func @scalar_copy_written
+// CHECK: upmem.static_alloc @alpha(mram)
+// CHECK: upmem.local_transfer
+module {
+  func.func @scalar_copy_written(%arg0: memref<i32>) {
+    %1 = upmem.alloc_dpus : !upmem.hierarchy<64x4>
+    upmem.load_program @dpu_kernels::@program on %1 : !upmem.hierarchy<64x4>
+    upmem.broadcast %arg0 onto @alpha of %1 : memref<i32> onto !upmem.hierarchy<64x4>
+    return
+  }
+  module @dpu_kernels {
+    upmem.dpu_program @program() tasklets(4) {
+      %alpha = upmem.static_alloc @alpha(mram) noinit : memref<i32, #upmem.mram>
+      %copy = memref.alloca() : memref<i32, #upmem.wram>
+      upmem.local_transfer %alpha into %copy : memref<i32, #upmem.mram> to memref<i32, #upmem.wram>
+      %v = memref.load %copy[] : memref<i32, #upmem.wram>
+      %v2 = arith.addi %v, %v : i32
+      memref.store %v2, %copy[] : memref<i32, #upmem.wram>
+      upmem.return
+    }
+  }
+}
+
+// -----
+
+// More than one granule: a broadcast operand, not a scalar, and it stays in
+// MRAM.
+
+// CHECK-LABEL: func.func @vector_stays
+// CHECK: upmem.static_alloc @x(mram)
+module {
+  func.func @vector_stays(%arg0: memref<4xi32>) {
+    %1 = upmem.alloc_dpus : !upmem.hierarchy<64x4>
+    upmem.load_program @dpu_kernels::@program on %1 : !upmem.hierarchy<64x4>
+    upmem.broadcast %arg0 onto @x of %1 : memref<4xi32> onto !upmem.hierarchy<64x4>
+    return
+  }
+  module @dpu_kernels {
+    upmem.dpu_program @program() tasklets(4) {
+      %x = upmem.static_alloc @x(mram) noinit : memref<4xi32, #upmem.mram>
+      %copy = memref.alloca() : memref<4xi32, #upmem.wram>
+      upmem.local_transfer %x into %copy : memref<4xi32, #upmem.mram> to memref<4xi32, #upmem.wram>
+      %c0 = arith.constant 0 : index
+      %v = memref.load %copy[%c0] : memref<4xi32, #upmem.wram>
+      upmem.return
+    }
+  }
+}
