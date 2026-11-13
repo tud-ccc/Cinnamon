@@ -366,43 +366,28 @@ static unsigned invariantLoadsAfterFullUnroll(AffineForOp forOp) {
 }
 
 /// The unroll factor for the innermost loop `forOp`: its trip count when that
-/// is at most `maxUnroll` or the fully unrolled body fits `maxBodyOps` (see
-/// below), else
+/// is at most `maxUnroll` or the fully unrolled body fits `maxBodyOps`, else
 /// the largest factor in [minUnroll, maxUnroll] dividing the trip count, else
 /// `maxUnroll` with a cleanup loop. Lowered while the unrolled body would
 /// exceed `maxBodyOps`.
 ///
-/// A loop longer than `maxUnroll` is not unrolled fully when that would hoist
-/// more values out of the enclosing loop than `registerBudget`, as a full
-/// unroll of the reduction loop under a partially jammed row loop does with
-/// its whole operand vector. The loop is then unrolled by a factor that leaves
-/// it at least two trips, so that its loads keep moving with it. A loop of at
-/// most `maxUnroll` trips is unrolled fully regardless: left with a few trips,
-/// every load in it computes its address from the induction variable, and
-/// across calls that variable and the buffer addresses take callee-saved
-/// registers from the accumulators. gemv_512MB's 16-trip reduction left at 2
-/// trips of 8 ran 25% slower than fully unrolled with its 16 operands hoisted
-/// and spilled.
+/// A full unroll is taken even when it makes more of the loop's loads
+/// invariant in the enclosing loop than there are registers: LLVM hoists them
+/// all and the register allocator spills them, but a spill slot is a WRAM
+/// word at a constant offset from the stack pointer, which the copies load as
+/// cheaply as the buffer they came from, while a loop left around them pays
+/// a counter, a branch and an address computation per trip. On one DPU
+/// on ATiM's schedule for MMTV 512 MB, whose 32-trip reduction runs over two
+/// jammed rows, the reduction fully unrolled -- its operands hoisted and
+/// spilled -- ran in 7.3% fewer cycles than in two trips of 16.
 static uint64_t chooseUnrollFactor(AffineForOp forOp, unsigned minUnroll,
-                                   unsigned maxUnroll, unsigned maxBodyOps,
-                                   unsigned registerBudget) {
+                                   unsigned maxUnroll, unsigned maxBodyOps) {
   std::optional<uint64_t> trip = affine::getConstantTripCount(forOp);
   if (!trip || *trip < 2)
     return 1;
   unsigned bodyOps = countBodyOps(forOp);
   uint64_t factor;
-  if (*trip <= maxUnroll) {
-    factor = *trip;
-  } else if (*trip * invariantLoadsAfterFullUnroll(forOp) > registerBudget) {
-    uint64_t cap = std::min<uint64_t>(maxUnroll, *trip / 2);
-    factor = cap;
-    for (uint64_t f = cap; f >= 2; --f) {
-      if (*trip % f == 0) {
-        factor = f;
-        break;
-      }
-    }
-  } else if (*trip * bodyOps <= maxBodyOps) {
+  if (*trip <= maxUnroll || *trip * bodyOps <= maxBodyOps) {
     factor = *trip;
   } else {
     factor = maxUnroll;
@@ -483,9 +468,8 @@ struct UpmemRegisterTileLoopsPass
     // then candidates for a full unroll of their own.
     llvm::SetVector<Operation *> outward;
     for (AffineForOp inner : innermostLoops) {
-      uint64_t factor = chooseUnrollFactor(
-          inner, minUnroll, maxUnroll, maxBodyOps,
-          bodyRegisterBudget(inner, registerBudget, callRegisterBudget));
+      uint64_t factor =
+          chooseUnrollFactor(inner, minUnroll, maxUnroll, maxBodyOps);
       if (factor < 2)
         continue;
       LLVM_DEBUG(llvm::dbgs()

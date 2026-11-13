@@ -721,7 +721,12 @@ def UpmemRegisterTileLoopsPass
     within a few percent of a full unroll at a fraction of the IRAM, but a
     short rolled loop still costs an elementwise kernel a few percent on the
     hardware, hence the full unroll up to `max-unroll`. `max-body-ops`
-    bounds the unrolled body's size in ops.
+    bounds the unrolled body's size in ops. A full unroll is taken even when
+    LLVM will hoist the copies' loads out of the enclosing loop and spill
+    them: a spill slot is a WRAM word at a constant offset from the stack
+    pointer, as cheap to load as the buffer it was copied from, so the spills
+    cost a copy per trip of the enclosing loop and save the rolled loop's
+    counter, branch and addressing on every trip of this one.
 
     A loop whose inner loop was unrolled fully is unrolled fully in turn,
     outward, as long as its body is arithmetic, loads and stores only, it

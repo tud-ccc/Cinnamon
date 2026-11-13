@@ -179,18 +179,17 @@
 // -----
 
 // Eight rows over a reduction of 32: the jam takes 4 rows, leaving the row
-// loop with two trips. A full unroll of the reduction fits max-body-ops, but it
-// would make all 32 x[k] invariant in the row loop, which loop-invariant code
-// motion then hoists -- 32 values, far past the register budget. The
-// reduction is unrolled by 16 instead, keeping two trips over which x[k]
-// moves.
+// loop with two trips. A full unroll of the reduction fits max-body-ops, so
+// it is taken, although it makes all 32 x[k] invariant in the row loop, far
+// past the register budget: they are hoisted and spilled, and a spill slot
+// is loaded as cheaply as x itself.
 //
 // CHECK-LABEL: upmem.dpu_program @jammed_short_reduction
 //       CHECK:   affine.for %{{.*}} = 0 to 8 step 4 {
-//       CHECK:     affine.for %{{.*}} = 0 to 32 step 16 iter_args(
-// CHECK-COUNT-64: arith.muli
-//   CHECK-NOT:       arith.muli
-//       CHECK:     }
+//   CHECK-NOT:     affine.for
+// CHECK-COUNT-128: arith.muli
+//   CHECK-NOT:     arith.muli
+//       CHECK:   upmem.return
   upmem.dpu_program @jammed_short_reduction() tasklets(1) {
     %A = memref.alloca() : memref<8x32xi8, #upmem.wram>
     %x = memref.alloca() : memref<32xi8, #upmem.wram>
