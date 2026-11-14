@@ -4,6 +4,7 @@
 #include "cinm-mlir/Utils/Scheduling/SchedulingSupport.h"
 #include "upmem_cost_model/Types.h"
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <llvm/ADT/DenseMap.h>
@@ -28,6 +29,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -67,6 +69,9 @@ struct DpuTranslator {
   /// store of every i8 kernel, pricing it at its loads alone -- so an unknown
   /// op refuses the program instead, like an unresolved trip count.
   std::string unsupportedOp;
+  /// The WRAM stack the spilled values of a loop are reloaded from, declared
+  /// on the first loop that spills (emitSpillReloads).
+  std::optional<ProgramBuilder::BufId> stackBuf;
 
   explicit DpuTranslator(ProgramBuilder &b) : builder(b) {}
 
@@ -467,6 +472,7 @@ struct DpuTranslator {
 
     iv_stack.push_back(forOp.getInductionVar());
     builder.beginLoop(0, *trips, 1);
+    emitSpillReloads(forOp);
 
     for (Operation &op : *forOp.getBody()) {
       if (isa<scf::YieldOp>(&op))
@@ -484,6 +490,56 @@ struct DpuTranslator {
       if (it != val_map.end())
         val_map[result] = it->second;
     }
+  }
+
+  /// The registers the values an innermost loop keeps live can occupy: the
+  /// DPU's 24, less the stack pointer, the return address and the address
+  /// and index temporaries of the body. On the class-20 GEMV of Llama 3.1
+  /// 8B at 128 DPUs, whose row loop uses 263 values computed before it, the
+  /// compiled loop reloads 240 of them from the stack every trip.
+  static constexpr unsigned kValueRegisters = 16;
+
+  /// What register pressure costs an innermost loop. The values its body
+  /// uses but does not compute -- hoisted loads such as a register-tiled
+  /// input slice, and its loop-carried accumulators -- are registers in the
+  /// IR, and free to use. Beyond kValueRegisters of them, the register
+  /// allocator spills the rest, and every use of a spilled value becomes a
+  /// WRAM load from the stack. A spilled value is not chosen here: each use
+  /// is charged a reload with the probability that its value is one of
+  /// those spilled. With 8-bit operands a multiply-accumulate is three
+  /// instructions, so a reload per use adds a third; the class-20 GEMVs of
+  /// Llama 3.1 8B ran 1.3-1.6x slower than priced without it.
+  void emitSpillReloads(scf::ForOp forOp) {
+    bool innermost =
+        !forOp.getBody()
+             ->walk([](scf::ForOp) { return WalkResult::interrupt(); })
+             .wasInterrupted();
+    if (!innermost)
+      return;
+    llvm::DenseSet<Value> liveIns;
+    int64_t uses = 0;
+    forOp.getBody()->walk([&](Operation *op) {
+      for (Value v : op->getOperands()) {
+        if (forOp->isAncestor(v.getParentBlock()->getParentOp()) ||
+            isa<MemRefType>(v.getType()) ||
+            v.getDefiningOp<arith::ConstantOp>())
+          continue;
+        liveIns.insert(v);
+        if (val_map.count(v))
+          ++uses;
+      }
+    });
+    uint64_t live = liveIns.size() + forOp.getNumRegionIterArgs();
+    if (live <= kValueRegisters)
+      return;
+    int64_t reloads = std::llround(static_cast<double>(uses) *
+                                   (live - kValueRegisters) / live);
+    if (reloads <= 0)
+      return;
+    if (!stackBuf)
+      stackBuf = builder.addBuffer("stack", MemSpace::WRAM, DType::I32);
+    for (int64_t i = 0; i < reloads; ++i)
+      builder.createLoad(*stackBuf);
   }
 
   void translateIf(scf::IfOp ifOp) {
