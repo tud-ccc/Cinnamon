@@ -22,7 +22,9 @@ struct Gemv {
     n = d[1];
     A = bench::random_vector(m * n);
     x = bench::random_vector(n);
-    c = bench::next_operand();
+    // PrIM's GEMV alpha (its host/app.c), and ATiM's harness sets the same:
+    // see geva.cpp.
+    c = 19;
     out = bench::output_vector(m);
     printf("%s  M=%zu N=%zu c=%lld", TOSTR(BENCH_FN), m, n, (long long)c);
   }

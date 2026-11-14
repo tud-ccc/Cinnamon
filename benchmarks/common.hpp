@@ -59,9 +59,11 @@ namespace bench {
 /// This is not a free parameter. On this hardware an integer multiply is a
 /// __mulsi3 call costing one step per significant bit of its smaller operand,
 /// so the range directly sets the price of the hottest instruction in every
-/// multiply-bearing kernel. The cost model's kMulOperandBits is derived from
-/// it and has to move with it. The range also has to keep reductions inside
-/// DTY -- see check_representable(), which enforces that per benchmark rather
+/// multiply-bearing kernel; the cost model prices that call at a fixed cost
+/// (kMulGeneralLatency in upmem_cost_model). The scalar operands of GEVA and
+/// GEMV are not drawn from it but fixed to PrIM's coefficients, the same in
+/// every system's harness. The range also has to keep reductions inside DTY
+/// -- see check_representable(), which enforces that per benchmark rather
 /// than leaving it to be assumed.
 inline constexpr int kOperandRange = 50;
 

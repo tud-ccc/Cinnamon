@@ -19,8 +19,12 @@ struct Geva {
     n = dims[0];
     x = bench::random_vector(n);
     y = bench::random_vector(n);
-    c = bench::next_operand();
-    d = bench::next_operand();
+    // PrIM's GEVA coefficients (its host/app.c), and ATiM's harness sets the
+    // same: a multiply's cost on the DPU depends on its operands' magnitude
+    // (one __mulsi3 step per bit of the smaller), and a scalar is an operand
+    // of every multiply, so every system is timed on the same two.
+    c = 3;
+    d = 5;
     out = bench::output_vector(n);
     printf("%s  n=%zu c=%lld d=%lld", TOSTR(BENCH_FN), n, (long long)c,
            (long long)d);
