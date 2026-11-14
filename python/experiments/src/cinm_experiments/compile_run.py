@@ -10,6 +10,7 @@ from __future__ import annotations
 import traceback
 import csv
 import dataclasses
+import os
 import pathlib
 import shlex
 import shutil
@@ -317,59 +318,109 @@ def run_config(
     processes as well as between iterations -- a 512 MB scatter measured
     27 to 35 ms by process -- so a median over one process's iterations can
     rank near-ties by which process got lucky. With several, the CSVs are
-    merged, see _merge_process_outputs."""
+    merged, see _merge_process_outputs.
+
+    The three steps are public for a caller that interleaves the processes
+    of several configs (start_run, run_process for each, finish_run)."""
     if not compiled.ok:
         return RunResult(compiled, False, pathlib.Path(), "not compiled")
-    cfg = compiled.config
-    bin_dir = compiled.compile_dir / "bin"
-    bench_bin = bin_dir / f"bench_{cfg.fn_name}"
-    output_dir = (
-        pathlib.Path(run_root) / cfg.system / cfg.fn_name / cfg.label / "output"
+    output_dir = start_run(compiled, run_root=run_root)
+    parts = process_parts(output_dir, processes)
+    err = None
+    for part in parts:
+        err = run_process(compiled, part=part, iters=iters)
+        if err:
+            break
+    return finish_run(
+        compiled,
+        output_dir=output_dir,
+        parts=parts,
+        iters=iters,
+        warmups=warmups,
+        error=err,
     )
-    # Everything this config left behind last time goes, before the hardware
-    # gets a chance to leave nothing: a run that fails writes no CSVs, so
-    # anything surviving here would be read as this run's measurement. That is
-    # worse than a hole -- measurements.net_time_ms() finds a number,
-    # clear_failed_bench() therefore never retries the config, and the stale
-    # timing (from a different build) reaches the aggregate unnoticed.
-    error_txt = output_dir.parent / "run_error.txt"
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    error_txt.unlink(missing_ok=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    parts = (
+
+def run_output_dir(compiled: CompiledConfig, run_root: pathlib.Path) -> pathlib.Path:
+    cfg = compiled.config
+    return pathlib.Path(run_root) / cfg.system / cfg.fn_name / cfg.label / "output"
+
+
+def process_parts(output_dir: pathlib.Path, processes: int) -> list[pathlib.Path]:
+    """Where each process writes: the output directory itself for one, a
+    directory per process for several, merged by finish_run."""
+    return (
         [output_dir]
         if processes == 1
         else [output_dir / f"process{p}" for p in range(processes)]
     )
-    err = None
-    for part in parts:
-        part.mkdir(parents=True, exist_ok=True)
-        try:
-            r = subprocess.run(
-                [str(bench_bin), str(part), str(iters)],
-                capture_output=True,
-                text=True,
-                cwd=str(bin_dir / cfg.fn_name),
-            )
-            if r.returncode != 0:
-                err = r.stderr
-        except Exception:
-            traceback.print_exc()
-            err = traceback.format_exc()
-        if err:
-            break
-    if processes > 1:
-        if not err:
+
+
+def start_run(compiled: CompiledConfig, *, run_root: pathlib.Path) -> pathlib.Path:
+    """The config's output directory, emptied.
+
+    Everything this config left behind last time goes, before the hardware
+    gets a chance to leave nothing: a run that fails writes no CSVs, so
+    anything surviving here would be read as this run's measurement. That is
+    worse than a hole -- measurements.net_time_ms() finds a number,
+    clear_failed_bench() therefore never retries the config, and the stale
+    timing (from a different build) reaches the aggregate unnoticed."""
+    output_dir = run_output_dir(compiled, run_root)
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    (output_dir.parent / "run_error.txt").unlink(missing_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
+
+
+def run_process(
+    compiled: CompiledConfig,
+    *,
+    part: pathlib.Path,
+    iters: int,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """One process of the benchmark, `iters` iterations, its CSVs into
+    `part`; its stderr if it failed, else None. `env` is added to this
+    process's environment only."""
+    cfg = compiled.config
+    bin_dir = compiled.compile_dir / "bin"
+    part.mkdir(parents=True, exist_ok=True)
+    try:
+        r = subprocess.run(
+            [str(bin_dir / f"bench_{cfg.fn_name}"), str(part), str(iters)],
+            capture_output=True,
+            text=True,
+            cwd=str(bin_dir / cfg.fn_name),
+            env={**os.environ, **env} if env else None,
+        )
+        if r.returncode != 0:
+            return r.stderr or f"exit status {r.returncode}"
+    except Exception:
+        traceback.print_exc()
+        return traceback.format_exc()
+    return None
+
+
+def finish_run(
+    compiled: CompiledConfig,
+    *,
+    output_dir: pathlib.Path,
+    parts: list[pathlib.Path],
+    iters: int,
+    warmups: int,
+    error: str | None,
+) -> RunResult:
+    """The processes' CSVs merged into `output_dir` (when there were several
+    and none failed), or the failure recorded beside it."""
+    if len(parts) > 1:
+        if not error:
             _merge_process_outputs(output_dir, parts, iters, warmups)
         for part in parts:
             shutil.rmtree(part, ignore_errors=True)
-
-    if err:
-        (output_dir.parent / "run_error.txt").write_text(err)
-        return RunResult(compiled, False, output_dir, err[-1000:])
-
+    if error:
+        (output_dir.parent / "run_error.txt").write_text(error)
+        return RunResult(compiled, False, output_dir, error[-1000:])
     return RunResult(compiled, True, output_dir)
 
 

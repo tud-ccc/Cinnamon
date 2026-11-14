@@ -214,6 +214,101 @@ def bench_one_config(
         )
 
 
+class InterleavedConfig:
+    """A compiled config benched one process per round by bench_interleaved,
+    beside other arms: its processes are spread over the rounds rather than
+    run back to back, so a drift in the machine during the run reaches every
+    arm of a round alike instead of whichever was benched at the time.
+
+    What bench_one_config does in one go, in the three steps the rounds
+    need, and with the same outcome: the processes' CSVs merged in the
+    config's output directory, a failure in run_error.txt beside it, and the
+    bench marker written either way."""
+
+    def __init__(
+        self,
+        config: compile_run.Config,
+        roots: MeasureRoots,
+        *,
+        iters: int,
+        warmups: int,
+        rounds: int,
+        env: dict[str, str] | None = None,
+        bench_marker: pathlib.Path | None = None,
+    ):
+        self.config, self.roots = config, roots
+        self.iters, self.warmups, self.rounds, self.env = iters, warmups, rounds, env
+        self.bench_marker = bench_marker or roots.bench_marker_of(config)
+        self.compiled = compile_run.discover_compiled(
+            [config], compile_root=roots.compile_root
+        )[0]
+        self.error: str | None = None
+
+    def __str__(self) -> str:
+        c = self.config
+        return f"{c.system} {c.fn_name} {c.label}"
+
+    def start(self) -> None:
+        if not self.compiled.ok:
+            print(f"  SKIP bench (not compiled): {self}")
+            return
+        self.output_dir = compile_run.start_run(
+            self.compiled, run_root=self.roots.run_root
+        )
+        self.parts = compile_run.process_parts(self.output_dir, self.rounds)
+
+    def run(self, k: int) -> None:
+        """Process k; nothing once a process has failed."""
+        if not self.compiled.ok or self.error:
+            return
+        part = self.parts[k]
+        err = compile_run.run_process(
+            self.compiled, part=part, iters=self.iters, env=self.env
+        )
+        if err and compile_run.is_dpu_allocation_error(err):
+            # retry once: allocation races with whatever else holds ranks
+            shutil.rmtree(part, ignore_errors=True)
+            err = compile_run.run_process(
+                self.compiled, part=part, iters=self.iters, env=self.env
+            )
+        self.error = err
+
+    def finish(self) -> None:
+        if self.compiled.ok:
+            r = compile_run.finish_run(
+                self.compiled,
+                output_dir=self.output_dir,
+                parts=self.parts,
+                iters=self.iters,
+                warmups=self.warmups,
+                error=self.error,
+            )
+            if not r.ok:
+                print(f"  FAIL run: {self}: {r.error[:200]}")
+        self.bench_marker.parent.mkdir(parents=True, exist_ok=True)
+        output = self.roots.run_output_dir_of(self.config)
+        timings = sorted(output.rglob("*.csv")) if output.exists() else []
+        self.bench_marker.write_text(f"{_digest(timings)}\n")
+
+
+def bench_interleaved(arms, *, rounds: int, lock: pathlib.Path | None, holder) -> bool:
+    """`rounds` rounds, each running one process of every arm, the arms'
+    order rotated by one each round so that none is always first or always
+    after the same neighbour. An arm is anything with start(), run(k) and
+    finish() -- InterleavedConfig, or a baseline's harness. `holder` (with
+    system, fn_name and label) names the run in the bench lock."""
+    with _held(lock, holder):
+        for arm in arms:
+            arm.start()
+        for k in range(rounds):
+            shift = k % len(arms) if arms else 0
+            for arm in arms[shift:] + arms[:shift]:
+                arm.run(k)
+        for arm in arms:
+            arm.finish()
+    return True
+
+
 class BenchLockHeld(RuntimeError):
     """Another process is benching on the same hardware."""
 
@@ -222,7 +317,31 @@ class GovernorNotPerformance(RuntimeError):
     """The CPU frequency governor is not `performance`."""
 
 
+class NotInBenchSession(RuntimeError):
+    """A bench run niced, or outside a bench session."""
+
+
 _GOVERNORS = pathlib.Path("/sys/devices/system/cpu")
+
+
+def check_bench_session() -> None:
+    """NotInBenchSession unless this process runs at nice 0 inside a bench
+    session (BENCH_SESSION=1, set by the artifact's
+    evaluation/tools/bench_session.sh).
+
+    A nice is inherited by everything a shell starts, and an unprivileged
+    user cannot lower it again: a session started at nice 5 benched all it
+    ran at 5, behind every other process on the machine. The session runs
+    the bench at nice 0 on all CPUs but one core, and confines the user's
+    other processes (editor, other sessions' compiles) to that core while it
+    runs."""
+    nice = os.getpriority(os.PRIO_PROCESS, 0)
+    if nice > 0:
+        raise NotInBenchSession(f"running at nice {nice}: not benching")
+    if os.environ.get("BENCH_SESSION") != "1":
+        raise NotInBenchSession(
+            "not in a bench session (evaluation/tools/bench_session.sh): not benching"
+        )
 
 
 def check_governor() -> None:
@@ -248,10 +367,11 @@ def check_governor() -> None:
 @contextlib.contextmanager
 def _held(lock: pathlib.Path | None, config: compile_run.Config):
     """An exclusive flock on `lock` for the duration, or BenchLockHeld; and
-    GovernorNotPerformance first, lock or not. The kernel drops the flock
+    GovernorNotPerformance or NotInBenchSession first, lock or not. The kernel drops the flock
     when its holder exits, so there is nothing stale to clean up after a
     crash."""
     check_governor()
+    check_bench_session()
     if lock is None:
         yield
         return
