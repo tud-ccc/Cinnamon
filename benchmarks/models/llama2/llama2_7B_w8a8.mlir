@@ -68,9 +68,10 @@ func.func @llama2_7B_w8a8(
 	%token : i32,
 	%pos : i32,
 	%attn_mask : tensor<1024xi32>,
-	// state: the key and value caches of every layer, updated in place
-	%kc : tensor<32x1024x4096xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
-	%vc : tensor<32x1024x4096xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
+	// state: the key and value caches of every layer, updated in place, head
+	// major ([layer, head, position, dim]) so that a head's slice is contiguous
+	%kc : tensor<32x32x1024x128xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k,l) -> (i,j,k,l)>},
+	%vc : tensor<32x32x1024x128xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k,l) -> (i,j,k,l)>},
 	// RoPE, Q14: row p holds cos/sin(p * freq(j)) for the 2048 rotated pairs
 	%rope_cos : tensor<1024x2048xi32> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
 	%rope_sin : tensor<1024x2048xi32> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
@@ -103,7 +104,7 @@ func.func @llama2_7B_w8a8(
 	// ---- decoder layers ----------------------------------------------------
 	%xL, %kcL, %vcL = scf.for %layer = %c0 to %c32 step %c1
 			iter_args(%x = %x_in, %kc0 = %kc, %vc0 = %vc)
-			-> (tensor<4096xi32>, tensor<32x1024x4096xi8>, tensor<32x1024x4096xi8>) {
+			-> (tensor<4096xi32>, tensor<32x32x1024x128xi8>, tensor<32x32x1024x128xi8>) {
 		%rms_att_w = tensor.extract_slice %rms_att_weights [%layer, 0] [1, 4096] [1, 1] : tensor<32x4096xi32> to tensor<4096xi32>
 		%xb = func.call @irmsnorm(%x, %rms_att_w) : (tensor<4096xi32>, tensor<4096xi32>) -> tensor<4096xi8>
 
@@ -118,14 +119,16 @@ func.func @llama2_7B_w8a8(
 		// RoPE on q and k, then the caches take this position's k and v
 		%q2 = func.call @irope(%q, %cos, %sin) : (tensor<4096xi8>, tensor<2048xi32>, tensor<2048xi32>) -> tensor<4096xi8>
 		%k2 = func.call @irope(%k, %cos, %sin) : (tensor<4096xi8>, tensor<2048xi32>, tensor<2048xi32>) -> tensor<4096xi8>
-		%kc1 = tensor.insert_slice %k2 into %kc0 [%layer, %pos_idx, 0] [1, 1, 4096] [1, 1, 1] : tensor<4096xi8> into tensor<32x1024x4096xi8>
-		%vc1 = tensor.insert_slice %v into %vc0 [%layer, %pos_idx, 0] [1, 1, 4096] [1, 1, 1] : tensor<4096xi8> into tensor<32x1024x4096xi8>
+		%k_heads = tensor.expand_shape %k2 [[0, 1]] output_shape [32, 128] : tensor<4096xi8> into tensor<32x128xi8>
+		%kc1 = tensor.insert_slice %k_heads into %kc0 [%layer, 0, %pos_idx, 0] [1, 32, 1, 128] [1, 1, 1, 1] : tensor<32x128xi8> into tensor<32x32x1024x128xi8>
+		%v_heads = tensor.expand_shape %v [[0, 1]] output_shape [32, 128] : tensor<4096xi8> into tensor<32x128xi8>
+		%vc1 = tensor.insert_slice %v_heads into %vc0 [%layer, 0, %pos_idx, 0] [1, 32, 1, 128] [1, 1, 1, 1] : tensor<32x128xi8> into tensor<32x32x1024x128xi8>
 
 		// attention over the whole cache of this layer
-		%lkc = tensor.extract_slice %kc1 [%layer, 0, 0] [1, 1024, 4096] [1, 1, 1] : tensor<32x1024x4096xi8> to tensor<1024x4096xi8>
-		%lvc = tensor.extract_slice %vc1 [%layer, 0, 0] [1, 1024, 4096] [1, 1, 1] : tensor<32x1024x4096xi8> to tensor<1024x4096xi8>
+		%lkc = tensor.extract_slice %kc1 [%layer, 0, 0, 0] [1, 32, 1024, 128] [1, 1, 1, 1] : tensor<32x32x1024x128xi8> to tensor<32x1024x128xi8>
+		%lvc = tensor.extract_slice %vc1 [%layer, 0, 0, 0] [1, 32, 1024, 128] [1, 1, 1, 1] : tensor<32x32x1024x128xi8> to tensor<32x1024x128xi8>
 		%ctx = func.call @imha(%q2, %lkc, %lvc, %attn_mask)
-			: (tensor<4096xi8>, tensor<1024x4096xi8>, tensor<1024x4096xi8>, tensor<1024xi32>) -> tensor<4096xi8>
+			: (tensor<4096xi8>, tensor<32x1024x128xi8>, tensor<32x1024x128xi8>, tensor<1024xi32>) -> tensor<4096xi8>
 
 		// output projection and residual. The residual is added after the
 		// projection is back at the activation scale, so it is requantized
@@ -156,7 +159,7 @@ func.func @llama2_7B_w8a8(
 		// iteration's buffer is what lets the loop bufferize in place (the
 		// caches are updated in place by their insert_slices already).
 		%x2m = bufferization.materialize_in_destination %x2 in %x : (tensor<4096xi32>, tensor<4096xi32>) -> tensor<4096xi32>
-		scf.yield %x2m, %kc1, %vc1 : tensor<4096xi32>, tensor<32x1024x4096xi8>, tensor<32x1024x4096xi8>
+		scf.yield %x2m, %kc1, %vc1 : tensor<4096xi32>, tensor<32x32x1024x128xi8>, tensor<32x32x1024x128xi8>
 	} {unroll_layers}
 
 	// ---- classifier ----------------------------------------------------------
@@ -177,7 +180,7 @@ func.func @llama2_7B_w8a8(
 // 1 x 1024 by 1024 x 128 product. Heads accumulate into one i32 context and
 // are requantized together after the loop.
 // ===========================================================================
-func.func @imha(%q : tensor<4096xi8>, %kc : tensor<1024x4096xi8>, %vc : tensor<1024x4096xi8>,
+func.func @imha(%q : tensor<4096xi8>, %kc : tensor<32x1024x128xi8>, %vc : tensor<32x1024x128xi8>,
                 %mask : tensor<1024xi32>) -> tensor<4096xi8> {
 	%c0 = arith.constant 0 : index
 	%c128 = arith.constant 128 : index
@@ -185,9 +188,10 @@ func.func @imha(%q : tensor<4096xi8>, %kc : tensor<1024x4096xi8>, %vc : tensor<1
 	%init_ctx = tensor.empty() : tensor<4096xi32>
 
 	%ctx_acc = scf.for %h = %c0 to %c4096 step %c128 iter_args(%ctx_i = %init_ctx) -> (tensor<4096xi32>) {
+		%kvh = arith.divui %h, %c128 : index
 		%qs = tensor.extract_slice %q [%h] [128] [1] : tensor<4096xi8> to tensor<128xi8>
-		%kh = tensor.extract_slice %kc [0, %h] [1024, 128] [1, 1] : tensor<1024x4096xi8> to tensor<1024x128xi8>
-		%vh = tensor.extract_slice %vc [0, %h] [1024, 128] [1, 1] : tensor<1024x4096xi8> to tensor<1024x128xi8>
+		%kh = tensor.extract_slice %kc [%kvh, 0, 0] [1, 1024, 128] [1, 1, 1] : tensor<32x1024x128xi8> to tensor<1024x128xi8>
+		%vh = tensor.extract_slice %vc [%kvh, 0, 0] [1, 1024, 128] [1, 1, 1] : tensor<32x1024x128xi8> to tensor<1024x128xi8>
 
 		%sc_acc = cinm.op.gemv %kh, %qs : tensor<1024x128xi8>, tensor<128xi8> -> tensor<1024xi32>
 		%sc = func.call @rescale_s(%sc_acc) : (tensor<1024xi32>) -> tensor<1024xi32>

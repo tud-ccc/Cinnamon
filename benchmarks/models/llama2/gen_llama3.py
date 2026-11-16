@@ -73,7 +73,7 @@ MLIR = Template(
 //
 // Grouped-query attention: Q is $H wide, K and V $KV, projected together by
 // one fused $QKV x $H weight. Query head h reads the key and value head
-// h / $GROUP, so the caches hold $KVH heads, $KV wide, and every key/value
+// h / $GROUP, so the caches hold $KVH heads of $HEAD, and every key/value
 // slice of a layer is read by $GROUP query heads. RoPE rotates the keys with
 // the first $KPAIRS pairs of the position's table row: the table repeats per
 // head, so any $KPAIRS consecutive pairs from a head boundary are the keys'
@@ -99,9 +99,10 @@ func.func @$NAME(
 	%token : i32,
 	%pos : i32,
 	%attn_mask : tensor<${N}xi32>,
-	// state: the key and value caches of every layer, updated in place
-	%kc : tensor<${L}x${N}x${KV}xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
-	%vc : tensor<${L}x${N}x${KV}xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
+	// state: the key and value caches of every layer, updated in place, head
+	// major ([layer, key/value head, position, dim]) so that a head's slice is contiguous
+	%kc : tensor<${L}x${KVH}x${N}x${HEAD}xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k,l) -> (i,j,k,l)>},
+	%vc : tensor<${L}x${KVH}x${N}x${HEAD}xi8> {bufferization.writable = true, bufferization.buffer_layout = affine_map<(i,j,k,l) -> (i,j,k,l)>},
 	// RoPE, Q14: row p holds cos/sin(p * freq(j)) for the $PAIRS rotated pairs
 	%rope_cos : tensor<${N}x${PAIRS}xi32> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
 	%rope_sin : tensor<${N}x${PAIRS}xi32> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
@@ -136,7 +137,7 @@ func.func @$NAME(
 	// ---- decoder layers ----------------------------------------------------
 	%xL, %kcL, %vcL = scf.for %layer = %c0 to %cL step %c1
 			iter_args(%x = %x_in, %kc0 = %kc, %vc0 = %vc)
-			-> (tensor<${H}xi32>, tensor<${L}x${N}x${KV}xi8>, tensor<${L}x${N}x${KV}xi8>) {
+			-> (tensor<${H}xi32>, tensor<${L}x${KVH}x${N}x${HEAD}xi8>, tensor<${L}x${KVH}x${N}x${HEAD}xi8>) {
 		%rms_att_w = tensor.extract_slice %rms_att_weights [%layer, 0] [1, $H] [1, 1] : tensor<${L}x${H}xi32> to tensor<${H}xi32>
 		%xb = func.call @irmsnorm(%x, %rms_att_w) : (tensor<${H}xi32>, tensor<${H}xi32>) -> tensor<${H}xi8>
 
@@ -151,14 +152,16 @@ func.func @$NAME(
 		// RoPE on q and k, then the caches take this position's k and v
 		%q2 = func.call @irope_q(%q, %cos, %sin) : (tensor<${H}xi8>, tensor<${PAIRS}xi32>, tensor<${PAIRS}xi32>) -> tensor<${H}xi8>
 		%k2 = func.call @irope_k(%k, %cos_k, %sin_k) : (tensor<${KV}xi8>, tensor<${KPAIRS}xi32>, tensor<${KPAIRS}xi32>) -> tensor<${KV}xi8>
-		%kc1 = tensor.insert_slice %k2 into %kc0 [%layer, %pos_idx, 0] [1, 1, $KV] [1, 1, 1] : tensor<${KV}xi8> into tensor<${L}x${N}x${KV}xi8>
-		%vc1 = tensor.insert_slice %v into %vc0 [%layer, %pos_idx, 0] [1, 1, $KV] [1, 1, 1] : tensor<${KV}xi8> into tensor<${L}x${N}x${KV}xi8>
+		%k_heads = tensor.expand_shape %k2 [[0, 1]] output_shape [${KVH}, ${HEAD}] : tensor<${KV}xi8> into tensor<${KVH}x${HEAD}xi8>
+		%kc1 = tensor.insert_slice %k_heads into %kc0 [%layer, 0, %pos_idx, 0] [1, ${KVH}, 1, ${HEAD}] [1, 1, 1, 1] : tensor<${KVH}x${HEAD}xi8> into tensor<${L}x${KVH}x${N}x${HEAD}xi8>
+		%v_heads = tensor.expand_shape %v [[0, 1]] output_shape [${KVH}, ${HEAD}] : tensor<${KV}xi8> into tensor<${KVH}x${HEAD}xi8>
+		%vc1 = tensor.insert_slice %v_heads into %vc0 [%layer, 0, %pos_idx, 0] [1, ${KVH}, 1, ${HEAD}] [1, 1, 1, 1] : tensor<${KVH}x${HEAD}xi8> into tensor<${L}x${KVH}x${N}x${HEAD}xi8>
 
 		// attention over the whole cache of this layer
-		%lkc = tensor.extract_slice %kc1 [%layer, 0, 0] [1, $N, $KV] [1, 1, 1] : tensor<${L}x${N}x${KV}xi8> to tensor<${N}x${KV}xi8>
-		%lvc = tensor.extract_slice %vc1 [%layer, 0, 0] [1, $N, $KV] [1, 1, 1] : tensor<${L}x${N}x${KV}xi8> to tensor<${N}x${KV}xi8>
+		%lkc = tensor.extract_slice %kc1 [%layer, 0, 0, 0] [1, ${KVH}, ${N}, ${HEAD}] [1, 1, 1, 1] : tensor<${L}x${KVH}x${N}x${HEAD}xi8> to tensor<${KVH}x${N}x${HEAD}xi8>
+		%lvc = tensor.extract_slice %vc1 [%layer, 0, 0, 0] [1, ${KVH}, ${N}, ${HEAD}] [1, 1, 1, 1] : tensor<${L}x${KVH}x${N}x${HEAD}xi8> to tensor<${KVH}x${N}x${HEAD}xi8>
 		%ctx = func.call @igqa(%q2, %lkc, %lvc, %attn_mask)
-			: (tensor<${H}xi8>, tensor<${N}x${KV}xi8>, tensor<${N}x${KV}xi8>, tensor<${N}xi32>) -> tensor<${H}xi8>
+			: (tensor<${H}xi8>, tensor<${KVH}x${N}x${HEAD}xi8>, tensor<${KVH}x${N}x${HEAD}xi8>, tensor<${N}xi32>) -> tensor<${H}xi8>
 
 		// output projection and residual, as in llama2_7B_w8a8.mlir
 		%wo_l = tensor.extract_slice %wo [%layer, 0, 0] [1, $H, $H] [1, 1, 1] : tensor<${L}x${H}x${H}xi8> to tensor<${H}x${H}xi8>
@@ -187,7 +190,7 @@ func.func @$NAME(
 		// iteration's buffer is what lets the loop bufferize in place (the
 		// caches are updated in place by their insert_slices already).
 		%x2m = bufferization.materialize_in_destination %x2 in %x : (tensor<${H}xi32>, tensor<${H}xi32>) -> tensor<${H}xi32>
-		scf.yield %x2m, %kc1, %vc1 : tensor<${H}xi32>, tensor<${L}x${N}x${KV}xi8>, tensor<${L}x${N}x${KV}xi8>
+		scf.yield %x2m, %kc1, %vc1 : tensor<${H}xi32>, tensor<${L}x${KVH}x${N}x${HEAD}xi8>, tensor<${L}x${KVH}x${N}x${HEAD}xi8>
 	} {unroll_layers}
 
 	// ---- classifier ----------------------------------------------------------
@@ -202,14 +205,14 @@ func.func @$NAME(
 // ===========================================================================
 // Grouped-query attention for one query over the layer's cache
 //
-// Per query head h: its key/value head is h / $GROUP, the $HEAD columns of the
-// caches at (h / $GROUP) * $HEAD. Then as llama2_7B_w8a8.mlir's @imha: scores =
+// Per query head h: its key/value head is h / $GROUP, a contiguous $N x $HEAD
+// slice of each cache. Then as llama2_7B_w8a8.mlir's @imha: scores =
 // K_kv q_h / sqrt($HEAD) over all $N cache rows, the additive mask, the integer
 // softmax, and the weighted sum of the value rows as a 1 x $N by $N x $HEAD
 // product. Heads accumulate into one i32 context and are requantized together
 // after the loop. The loop is unrolled, which makes every offset a constant.
 // ===========================================================================
-func.func @igqa(%q : tensor<${H}xi8>, %kc : tensor<${N}x${KV}xi8>, %vc : tensor<${N}x${KV}xi8>,
+func.func @igqa(%q : tensor<${H}xi8>, %kc : tensor<${KVH}x${N}x${HEAD}xi8>, %vc : tensor<${KVH}x${N}x${HEAD}xi8>,
                 %mask : tensor<${N}xi32>) -> tensor<${H}xi8> {
 	%c0 = arith.constant 0 : index
 	%chead = arith.constant $HEAD : index
@@ -219,10 +222,9 @@ func.func @igqa(%q : tensor<${H}xi8>, %kc : tensor<${N}x${KV}xi8>, %vc : tensor<
 
 	%ctx_acc = scf.for %h = %c0 to %cH step %chead iter_args(%ctx_i = %init_ctx) -> (tensor<${H}xi32>) {
 		%kvh = arith.divui %h, %cgroup : index
-		%kvo = arith.muli %kvh, %chead : index
 		%qs = tensor.extract_slice %q [%h] [$HEAD] [1] : tensor<${H}xi8> to tensor<${HEAD}xi8>
-		%kh = tensor.extract_slice %kc [0, %kvo] [$N, $HEAD] [1, 1] : tensor<${N}x${KV}xi8> to tensor<${N}x${HEAD}xi8>
-		%vh = tensor.extract_slice %vc [0, %kvo] [$N, $HEAD] [1, 1] : tensor<${N}x${KV}xi8> to tensor<${N}x${HEAD}xi8>
+		%kh = tensor.extract_slice %kc [%kvh, 0, 0] [1, ${N}, ${HEAD}] [1, 1, 1] : tensor<${KVH}x${N}x${HEAD}xi8> to tensor<${N}x${HEAD}xi8>
+		%vh = tensor.extract_slice %vc [%kvh, 0, 0] [1, ${N}, ${HEAD}] [1, 1, 1] : tensor<${KVH}x${N}x${HEAD}xi8> to tensor<${N}x${HEAD}xi8>
 
 		%sc_acc = cinm.op.gemv %kh, %qs : tensor<${N}x${HEAD}xi8>, tensor<${HEAD}xi8> -> tensor<${N}xi32>
 		%sc = func.call @rescale_s(%sc_acc) : (tensor<${N}xi32>) -> tensor<${N}xi32>
