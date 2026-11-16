@@ -28,8 +28,9 @@
 // placeholder multiply-shift. The run is faithful in shape, op sequence and
 // data movement, not in what it computes.
 //
-// Grouped-query attention: Q is 4096 wide, K and V 1024, projected together by
-// one fused 6144 x 4096 weight. Query head h reads the key and value head
+// Grouped-query attention: Q is 4096 wide, K and V 1024, projected by their own
+// 4096 x 4096 and 1024 x 4096 weights, kept apart so that they may run at the same
+// time. Query head h reads the key and value head
 // h / 4, so the caches hold 8 heads of 128, and every key/value
 // slice of a layer is read by 4 query heads. RoPE rotates the keys with
 // the first 512 pairs of the position's table row: the table repeats per
@@ -40,8 +41,8 @@
 // 6.50 GB of layer weights, 512 MB of classifier (rows padded to 131072; the pad
 // rows are zero in the checkpoint and the logits are the first 128256), 256 MB of
 // RoPE tables -- resident on the device. The caches (1024 MB, i8) are
-// per-call state. Per layer the QKV weight is 24 MB, w1/w2/w3 56 MB each and
-// wo 16 MB.
+// per-call state. Per layer the Q weight and wo are 16 MB each, K and V 4 MB
+// each, w1/w2/w3 56 MB each.
 //
 // The per-head loop is unrolled by llama3_8B_w8a8.schedule.mlir (the front
 // end preloads it); the layer loop stays rolled, each layer's weight being
@@ -66,7 +67,9 @@ func.func @llama3_8B_w8a8_n16384(
 	// weights, stored [layer][out][in]
 	%embedding_table : tensor<128256x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
 	%rms_att_weights : tensor<32x4096xi32> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
-	%wqkv : tensor<32x6144x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
+	%wq : tensor<32x4096x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
+	%wk : tensor<32x1024x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
+	%wv : tensor<32x1024x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
 	%wo : tensor<32x4096x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
 	%rms_ffn_weights : tensor<32x4096xi32> {cinm.static, bufferization.buffer_layout = affine_map<(i,j) -> (i,j)>},
 	%w1 : tensor<32x14336x4096xi8> {cinm.static, bufferization.buffer_layout = affine_map<(i,j,k) -> (i,j,k)>},
@@ -98,13 +101,17 @@ func.func @llama3_8B_w8a8_n16384(
 		%rms_att_w = tensor.extract_slice %rms_att_weights [%layer, 0] [1, 4096] [1, 1] : tensor<32x4096xi32> to tensor<4096xi32>
 		%xb = func.call @irmsnorm(%x, %rms_att_w) : (tensor<4096xi32>, tensor<4096xi32>) -> tensor<4096xi8>
 
-		// Q, K, V in one GEMV against the fused weight, requantized together
-		%wqkv_l = tensor.extract_slice %wqkv [%layer, 0, 0] [1, 6144, 4096] [1, 1, 1] : tensor<32x6144x4096xi8> to tensor<6144x4096xi8>
-		%qkv_acc = cinm.op.gemv %wqkv_l, %xb : tensor<6144x4096xi8>, tensor<4096xi8> -> tensor<6144xi32>
-		%qkv = func.call @requant_qkv(%qkv_acc) : (tensor<6144xi32>) -> tensor<6144xi8>
-		%q = tensor.extract_slice %qkv [0] [4096] [1] : tensor<6144xi8> to tensor<4096xi8>
-		%k = tensor.extract_slice %qkv [4096] [1024] [1] : tensor<6144xi8> to tensor<1024xi8>
-		%v = tensor.extract_slice %qkv [5120] [1024] [1] : tensor<6144xi8> to tensor<1024xi8>
+		// Q, K and V, three GEMVs: they are independent, so they may run at
+		// the same time
+		%wq_l = tensor.extract_slice %wq [%layer, 0, 0] [1, 4096, 4096] [1, 1, 1] : tensor<32x4096x4096xi8> to tensor<4096x4096xi8>
+		%wk_l = tensor.extract_slice %wk [%layer, 0, 0] [1, 1024, 4096] [1, 1, 1] : tensor<32x1024x4096xi8> to tensor<1024x4096xi8>
+		%wv_l = tensor.extract_slice %wv [%layer, 0, 0] [1, 1024, 4096] [1, 1, 1] : tensor<32x1024x4096xi8> to tensor<1024x4096xi8>
+		%q_acc = cinm.op.gemv %wq_l, %xb : tensor<4096x4096xi8>, tensor<4096xi8> -> tensor<4096xi32>
+		%k_acc = cinm.op.gemv %wk_l, %xb : tensor<1024x4096xi8>, tensor<4096xi8> -> tensor<1024xi32>
+		%v_acc = cinm.op.gemv %wv_l, %xb : tensor<1024x4096xi8>, tensor<4096xi8> -> tensor<1024xi32>
+		%q = func.call @requant_v(%q_acc) : (tensor<4096xi32>) -> tensor<4096xi8>
+		%k = func.call @requant_kv(%k_acc) : (tensor<1024xi32>) -> tensor<1024xi8>
+		%v = func.call @requant_kv(%v_acc) : (tensor<1024xi32>) -> tensor<1024xi8>
 
 		// RoPE on q and k, then the caches take this position's k and v
 		%q2 = func.call @irope_q(%q, %cos, %sin) : (tensor<4096xi8>, tensor<2048xi32>, tensor<2048xi32>) -> tensor<4096xi8>
@@ -450,14 +457,14 @@ func.func @requant_v(%x : tensor<4096xi32>) -> tensor<4096xi8> {
 	return %r : tensor<4096xi8>
 }
 
-func.func @requant_qkv(%x : tensor<6144xi32>) -> tensor<6144xi8> {
-	%init = tensor.empty() : tensor<6144xi8>
-	%r = linalg.map ins(%x : tensor<6144xi32>) outs(%init : tensor<6144xi8>)
+func.func @requant_kv(%x : tensor<1024xi32>) -> tensor<1024xi8> {
+	%init = tensor.empty() : tensor<1024xi8>
+	%r = linalg.map ins(%x : tensor<1024xi32>) outs(%init : tensor<1024xi8>)
 		(%v : i32, %o : i8) {
 			%y = func.call @requant_scalar(%v) : (i32) -> i8
 			linalg.yield %y : i8
 		}
-	return %r : tensor<6144xi8>
+	return %r : tensor<1024xi8>
 }
 
 func.func @requant_f(%x : tensor<14336xi32>) -> tensor<14336xi8> {
