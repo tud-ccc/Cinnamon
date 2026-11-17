@@ -50,7 +50,7 @@ template <class T> using Buffer = std::vector<T, Uninit<T>>;
 
 namespace {
 
-constexpr size_t HEAD = H / A, KV = KVH * HEAD, PAIRS = H / 2;
+constexpr size_t HEAD = H / A, KV = KVH * HEAD, QKV = H + 2 * KV, PAIRS = H / 2;
 constexpr int32_t POS = N / 2;
 
 // Filled by a xorshift per chunk, on every core: a model materialises
@@ -94,9 +94,7 @@ template <class T> Buffer<T> rnd(size_t n) {
   X(rope_sin, int32_t, N *PAIRS)                                               \
   X(embedding_table, int8_t, V *H)                                             \
   X(rms_att_weights, int32_t, L *H)                                            \
-  X(wq, int8_t, L * H * H)                                                     \
-  X(wk, int8_t, L * KV * H)                                                    \
-  X(wv, int8_t, L * KV * H)                                                    \
+  X(wqkv, int8_t, L * QKV * H)                                                 \
   X(wo, int8_t, L * H * H)                                                     \
   X(rms_ffn_weights, int32_t, L *H)                                            \
   X(w1, int8_t, L * F * H)                                                     \
