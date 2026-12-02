@@ -1437,6 +1437,12 @@ static LogicalResult printBufferDecl(CppEmitter &emitter,
   // the WRAM side to char* themselves, so byte addressing still works there.
   auto &out = emitter.ostream();
   auto bufferType = op.getBuffer().getType();
+  // Buffers are sized, and moved by the transfer emitters, in (bit width / 8)
+  // bytes per element. That is wrong unless the width is a whole number of
+  // bytes, and zero for i1.
+  if (bufferType.getElementTypeBitWidth() % 8 != 0)
+    return op->emitError("cannot emit C for this buffer: element type ")
+           << bufferType.getElementType() << " is not a whole number of bytes";
   auto eltWidthBytes = bufferType.getElementTypeBitWidth() / 8;
   if (op.isWram()) {
     if (failed(emitter.emitType(op->getLoc(), bufferType.getElementType())))
