@@ -41,6 +41,13 @@ endif()
 
 # Set global language standard to C++20.
 set(CMAKE_CXX_STANDARD 20 CACHE STRING "C++ standard to conform to")
+# We use no C++20 modules. Scanning for them would run clang-scan-deps on
+# every source, and the one CMake finds next to a wrapped compiler (Nix, some
+# conda setups) lacks the wrapper's include paths: even <iosfwd> is then not
+# found, which LLVM's configure check reports as a libstdc++ older than 7.4.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+# Including in the projects of try_compile, where LLVM's checks run.
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_CXX_SCAN_FOR_MODULES)
 
 # Installed binaries look for their libraries next to themselves, so the
 # prefix can be moved or recreated elsewhere without relinking. MLIR's library

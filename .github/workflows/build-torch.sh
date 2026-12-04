@@ -131,7 +131,10 @@ if [[ "$need_config" -eq 1 ]]; then
   # drops a library that nothing needs *yet*, leaving undefined references to
   # mlir::impl::foldCastInterfaceOp and friends.
   linker_flags="${linker_flags}${LDFLAGS:+ ${LDFLAGS//-Wl,--as-needed/-Wl,--no-as-needed}}"
-  export LDFLAGS="${LDFLAGS//-Wl,--as-needed/-Wl,--no-as-needed}"
+  # Only when set: outside conda's toolchains nothing need define it.
+  if [[ -n "${LDFLAGS:-}" ]]; then
+    export LDFLAGS="${LDFLAGS//-Wl,--as-needed/-Wl,--no-as-needed}"
+  fi
 
   extra_opts=()
   if [[ -n "${TORCH_MLIR_CMAKE_OPTIONS:-}" ]]; then
