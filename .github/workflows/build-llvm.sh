@@ -146,6 +146,28 @@ check_llvm_compiler() {
 
 if [[ "$build_llvm" -eq 0 ]]; then
   status "Not building LLVM; using '$llvm_build_dir'"
+  # Caught here rather than left to Torch-MLIR and Cinnamon: they would only
+  # fail once they link, on an -lMLIRParser that makes the compiler look broken.
+  # The libraries as well as the CMake package: a tree configured once with
+  # MLIR keeps its MLIRConfig.cmake after a reconfiguration without it.
+  if [[ ! -f "$mlir_cmake_dir/MLIRConfig.cmake" ]] ||
+     ! [[ -e "$llvm_build_dir/lib/libMLIRIR.so" || -e "$llvm_build_dir/lib/libMLIRIR.dylib" ||
+          -e "$llvm_build_dir/lib/libMLIRIR.a" ]]; then
+    if [[ ! -d "$llvm_build_dir" ]]; then
+      error "The LLVM build directory '$llvm_build_dir' does not exist."
+    else
+      error "'$llvm_build_dir' is not a built LLVM with MLIR: it has no MLIR libraries."
+      error "Configure it with -DLLVM_ENABLE_PROJECTS=mlir (cinnamon/llvm-config.cmake in the"
+      error "LLVM fork has the settings Cinnamon expects) and build it."
+    fi
+    if [[ -n "${LLVM_BUILD_DIR:-}" ]]; then
+      error "It comes from LLVM_BUILD_DIR (set in .env or the environment). Build that LLVM"
+      error "with MLIR first, or unset LLVM_BUILD_DIR to use a prebuilt one or build the submodule."
+    else
+      error "-no-llvm skips building it; build LLVM first, or drop -no-llvm."
+    fi
+    exit 1
+  fi
   check_llvm_compiler "$llvm_build_dir" "LLVM in '$llvm_build_dir'" \
     "Build with the compiler it was built with: set CC and CXX to it in .env and" \
     "use the 'host' pixi environment ('pixi run -e host configure'), which is where" \

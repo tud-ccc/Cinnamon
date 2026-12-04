@@ -54,6 +54,11 @@ if [[ -n "$mlir_pyext" ]]; then
     error "Build that LLVM with this Python, use one whose bindings match, or pass -no-torch-mlir."
     exit 1
   fi
+else
+  error "The LLVM in '$llvm_build_dir' has no MLIR Python bindings, which Torch-MLIR builds on."
+  error "Configure it with -DMLIR_ENABLE_BINDINGS_PYTHON=ON (cinnamon/llvm-config.cmake in"
+  error "the LLVM fork sets it) and this Python, or pass -no-torch-mlir."
+  exit 1
 fi
 
 cache_file="$torch_mlir_build_dir/CMakeCache.txt"
