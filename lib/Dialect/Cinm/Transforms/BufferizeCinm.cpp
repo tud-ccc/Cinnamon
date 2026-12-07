@@ -16,11 +16,13 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "llvm/Support/Casting.h"
+#include <algorithm>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/Dialect/Bufferization/IR/BufferizationTypeInterfaces.h>
 #include <mlir/IR/Value.h>
+#include <optional>
 
 using namespace mlir;
 
@@ -122,6 +124,55 @@ static bool isValueWritten(Value value,
   return false;
 }
 
+/// How `value`, yielded by a compute block, may relate to the buffer of the
+/// block's body argument `bbarg`: through a chain of the body's ops, each
+/// with a result aliasing one of its operands (their own
+/// getAliasingOpOperands: a linalg op's result and its init,
+/// tensor.insert_slice's and its destination, ...), from `value` back to
+/// `bbarg`. Equivalent if every such chain is equivalent at every step (a
+/// fill, then a matvec into it), Unknown if one is not; none if no chain
+/// reaches `bbarg`.
+///
+/// These relations are the ops' own and hold before the analysis has decided
+/// anything. The equivalence classes do not (areEquivalentBufferizedValues):
+/// One-Shot Bufferize fills them in only once every operand is decided
+/// (equivalenceAnalysis, after the in-place analysis), so while it decides,
+/// a body that computes into its argument is not yet equivalent to it.
+static std::optional<bufferization::BufferRelation>
+relationToBodyArgument(Value value, BlockArgument bbarg,
+                       const bufferization::AnalysisState &state) {
+  // (value, whether the chain to it is equivalent so far)
+  SmallVector<std::pair<Value, bool>> worklist{{value, true}};
+  // Visited along an equivalent chain, and along one that is not.
+  llvm::DenseSet<Value> visited[2];
+  std::optional<bufferization::BufferRelation> relation;
+  while (!worklist.empty()) {
+    auto [v, equivalent] = worklist.pop_back_val();
+    if (v == bbarg) {
+      relation =
+          equivalent && relation != bufferization::BufferRelation::Unknown
+              ? bufferization::BufferRelation::Equivalent
+              : bufferization::BufferRelation::Unknown;
+      continue;
+    }
+    // Only a tensor has a buffer (a block may yield a scalar too).
+    if (!isa<TensorType>(v.getType()) || !visited[equivalent].insert(v).second)
+      continue;
+    // Another block argument (of a region nested in the body) leads nowhere:
+    // the op owning that region is reached through its own result.
+    auto res = dyn_cast<OpResult>(v);
+    if (!res)
+      continue;
+    for (bufferization::AliasingOpOperand alias :
+         state.getAliasingOpOperands(res))
+      worklist.push_back(
+          {alias.opOperand->get(),
+           equivalent &&
+               alias.relation == bufferization::BufferRelation::Equivalent});
+  }
+  return relation;
+}
+
 struct ComputeBufferizableInterface
     : public bufferization::BufferizableOpInterface::ExternalModel<
           ComputeBufferizableInterface, cinm::ComputeBlockOp> {
@@ -178,6 +229,15 @@ struct ComputeBufferizableInterface
       if (state.areEquivalentBufferizedValues(yielded, bbarg)) {
         aliasing.emplace_back(result, bufferization::BufferRelation::Equivalent,
                               true);
+      } else if (auto relation =
+                     relationToBodyArgument(yielded, bbarg, state)) {
+        // Not known equivalent yet -- during the in-place analysis nothing
+        // is -- but the result may be the operand's buffer: without this,
+        // a later read of the result is not a read of the operand's buffer,
+        // and a second block writing that buffer in place (two blocks whose
+        // inits CSE merged into one tensor.empty) is no conflict. Not
+        // definite: the body's own ops may still go out of place.
+        aliasing.emplace_back(result, *relation, false);
       }
     }
     return aliasing;
@@ -207,8 +267,20 @@ struct ComputeBufferizableInterface
         return std::move(result);
       }
     }
-
-    getComputeYieldAliasingOpOperands(op, value, state, result);
+    // Not known equivalent yet (during the in-place analysis nothing is):
+    // the operands the result may hold the buffer of, as getAliasingValues
+    // reports them. Equivalent ones first: defaultGetBufferType reads a
+    // result's buffer type off the first alias when it is equivalent.
+    for (auto [bbarg, opnd] : computeBlockOp.zipArgsWithOpOperands())
+      if (auto relation = relationToBodyArgument(yielded, bbarg, state))
+        result.emplace_back(&opnd, *relation, false);
+    std::stable_partition(result.begin(), result.end(), [](const auto &alias) {
+      return alias.relation == bufferization::BufferRelation::Equivalent;
+    });
+    // A result that holds no operand's buffer (a body computing into a
+    // buffer of its own) is the value it yields.
+    if (result.empty())
+      getComputeYieldAliasingOpOperands(op, value, state, result);
     return std::move(result);
   }
 

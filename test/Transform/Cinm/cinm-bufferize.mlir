@@ -85,3 +85,37 @@ func.func @insert_slice_in_block(%A: tensor<8x1024xi32>, %B: tensor<1024xi32>) -
     }
     func.return %r : tensor<64xi32>
 }
+
+// Two blocks computing into one tensor.empty (CSE merges their inits, as in a
+// gated FFN's gate and up projections) while a third reads both results: the
+// two results need buffers of their own. A block's result may hold its
+// operand's buffer before the analysis knows the two equivalent; reporting
+// no alias until then let both blocks write the one buffer in place.
+
+// CHECK-LABEL: shared_empty_init
+func.func @shared_empty_init(%WG: tensor<8x4xi32>, %WU: tensor<8x4xi32>, %X: tensor<4xi32>) -> tensor<8xi32> {
+    // CHECK:     %[[U_BUF:.*]] = memref.alloc() {{.*}}: memref<8xi32>
+    // CHECK:     %[[G_BUF:.*]] = memref.alloc() {{.*}}: memref<8xi32>
+    // CHECK:     %[[G:.*]] = cinm.compute_block ({{.*}}, %{{.*}} = %[[G_BUF]] : memref<8xi32>,
+    // CHECK:     %[[U:.*]] = cinm.compute_block ({{.*}}, %{{.*}} = %[[U_BUF]] : memref<8xi32>,
+    // CHECK:     cinm.compute_block (%{{.*}} = %[[G]] : memref<8xi32>, %{{.*}} = %[[U]] : memref<8xi32>,
+    %e = tensor.empty() : tensor<8xi32>
+    %g = cinm.compute_block (%w = %WG : tensor<8x4xi32>, %o = %e : tensor<8xi32>, %v = %X : tensor<4xi32>) -> tensor<8xi32> {
+        %c0 = arith.constant 0 : i32
+        %z = linalg.fill ins(%c0 : i32) outs(%o : tensor<8xi32>) -> tensor<8xi32>
+        %r = linalg.matvec ins(%w, %v : tensor<8x4xi32>, tensor<4xi32>) outs(%z : tensor<8xi32>) -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    %u = cinm.compute_block (%w = %WU : tensor<8x4xi32>, %o = %e : tensor<8xi32>, %v = %X : tensor<4xi32>) -> tensor<8xi32> {
+        %c0 = arith.constant 0 : i32
+        %z = linalg.fill ins(%c0 : i32) outs(%o : tensor<8xi32>) -> tensor<8xi32>
+        %r = linalg.matvec ins(%w, %v : tensor<8x4xi32>, tensor<4xi32>) outs(%z : tensor<8xi32>) -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    %e2 = tensor.empty() : tensor<8xi32>
+    %s = cinm.compute_block (%a = %g : tensor<8xi32>, %b = %u : tensor<8xi32>, %o = %e2 : tensor<8xi32>) -> tensor<8xi32> {
+        %r = linalg.add ins(%a, %b : tensor<8xi32>, tensor<8xi32>) outs(%o : tensor<8xi32>) -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    func.return %s : tensor<8xi32>
+}
