@@ -192,6 +192,36 @@ struct ComputeBufferizableInterface
     return isValueWritten(bbarg, state);
   }
 
+  /// Element-wise for `opOperands` if their body arguments are all used by
+  /// one op of the body, itself element-wise for those uses (a linalg op with
+  /// parallel loops and identity maps): its loads at a position precede its
+  /// stores there, and no other op of the body touches those arguments --
+  /// nothing reads an input after a store into an output it shares a buffer
+  /// with. What lets a block that maps an input into a CSE-merged init (a
+  /// masking, a rescale) write over that input.
+  bool bufferizesToElementwiseAccess(Operation *op,
+                                     const bufferization::AnalysisState &state,
+                                     ArrayRef<OpOperand *> opOperands) const {
+    auto computeBlockOp = cast<cinm::ComputeBlockOp>(op);
+    Operation *user = nullptr;
+    SmallVector<OpOperand *> uses;
+    for (OpOperand *opnd : opOperands) {
+      BlockArgument bbarg =
+          computeBlockOp.getBodyArguments()[opnd->getOperandNumber()];
+      for (OpOperand &use : bbarg.getUses()) {
+        if (user && use.getOwner() != user)
+          return false;
+        user = use.getOwner();
+        uses.push_back(&use);
+      }
+    }
+    if (!user)
+      return false;
+    auto bufferizable = state.getOptions().dynCastBufferizableOp(user);
+    return bufferizable &&
+           bufferizable.bufferizesToElementwiseAccess(state, uses);
+  }
+
   bool isWritable(Operation *, Value,
                   const bufferization::AnalysisState &) const {
     // Like scf.for, the body arguments are the operand buffers themselves:

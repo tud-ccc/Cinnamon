@@ -119,3 +119,51 @@ func.func @shared_empty_init(%WG: tensor<8x4xi32>, %WU: tensor<8x4xi32>, %X: ten
     }
     func.return %s : tensor<8xi32>
 }
+
+// A block mapping the result of another into the init both share (a masking
+// after the scores' matvec) may write over its input when its body is
+// element-wise in them: one buffer.
+
+// CHECK-LABEL: elementwise_over_input
+func.func @elementwise_over_input(%W: tensor<8x4xi32>, %X: tensor<4xi32>, %M: tensor<8xi32>) -> tensor<8xi32> {
+    // CHECK:     %[[BUF:.*]] = memref.alloc() {{.*}}: memref<8xi32>
+    // CHECK-NOT: memref.alloc
+    // CHECK:     %[[S:.*]] = cinm.compute_block ({{.*}}, %{{.*}} = %[[BUF]] : memref<8xi32>,
+    // CHECK:     cinm.compute_block (%{{.*}} = %[[S]] : memref<8xi32>, %{{.*}} = %{{.*}} : memref<8xi32>, %{{.*}} = %[[BUF]] : memref<8xi32>)
+    %e = tensor.empty() : tensor<8xi32>
+    %s = cinm.compute_block (%w = %W : tensor<8x4xi32>, %o = %e : tensor<8xi32>, %v = %X : tensor<4xi32>) -> tensor<8xi32> {
+        %c0 = arith.constant 0 : i32
+        %z = linalg.fill ins(%c0 : i32) outs(%o : tensor<8xi32>) -> tensor<8xi32>
+        %r = linalg.matvec ins(%w, %v : tensor<8x4xi32>, tensor<4xi32>) outs(%z : tensor<8xi32>) -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    %m = cinm.compute_block (%a = %s : tensor<8xi32>, %b = %M : tensor<8xi32>, %o = %e : tensor<8xi32>) -> tensor<8xi32> {
+        %r = linalg.add ins(%a, %b : tensor<8xi32>, tensor<8xi32>) outs(%o : tensor<8xi32>) -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    func.return %m : tensor<8xi32>
+}
+
+// The same with a body that reads its input in another order than it writes
+// (a reversal): writing over the input would read overwritten elements, so
+// the block gets a buffer of its own.
+
+// CHECK-LABEL: reversal_over_input
+func.func @reversal_over_input(%W: tensor<8x4xi32>, %X: tensor<4xi32>) -> tensor<8xi32> {
+    // CHECK-COUNT-2: memref.alloc() {{.*}}: memref<8xi32>
+    %e = tensor.empty() : tensor<8xi32>
+    %s = cinm.compute_block (%w = %W : tensor<8x4xi32>, %o = %e : tensor<8xi32>, %v = %X : tensor<4xi32>) -> tensor<8xi32> {
+        %c0 = arith.constant 0 : i32
+        %z = linalg.fill ins(%c0 : i32) outs(%o : tensor<8xi32>) -> tensor<8xi32>
+        %r = linalg.matvec ins(%w, %v : tensor<8x4xi32>, tensor<4xi32>) outs(%z : tensor<8xi32>) -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    %m = cinm.compute_block (%a = %s : tensor<8xi32>, %o = %e : tensor<8xi32>) -> tensor<8xi32> {
+        %r = linalg.generic {indexing_maps = [affine_map<(d0) -> (7 - d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%a : tensor<8xi32>) outs(%o : tensor<8xi32>) {
+        ^bb0(%in: i32, %out: i32):
+            linalg.yield %in : i32
+        } -> tensor<8xi32>
+        cinm.yield %r : tensor<8xi32>
+    }
+    func.return %m : tensor<8xi32>
+}
