@@ -480,10 +480,11 @@ def UpmemInferAcceleratorPass : Pass<"upmem-infer-accelerator", "ModuleOp"> {
            "(non-pinned) placement pays and pinning avoids">,
     Option<"allocationGranularity", "allocation-granularity", "int64_t",
            "64",
-           "Graph allocation only: preferred quantum of a DPU-set size. The "
-           "profiling menu prefers multiples of it (rank-sized sets keep "
-           "host<->DPU transfers rank-parallel) but falls back to whatever "
-           "divides the problem size when no such multiple does">,
+           "Preferred quantum of a DPU-set size, and the fewest DPUs the "
+           "search space starts at (capped at the platform's). Graph "
+           "allocation's profiling menu prefers multiples of it (rank-sized "
+           "sets keep host<->DPU transfers rank-parallel) but falls back to "
+           "whatever divides the problem size when no such multiple does">,
     Option<"screenMenuAgainstHost", "screen-menu", "bool", "true",
            "Graph allocation only: before profiling a block, drop the DPU "
            "counts whose roofline cannot beat the host's for that block, and "

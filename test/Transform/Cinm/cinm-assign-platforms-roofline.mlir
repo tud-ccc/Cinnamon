@@ -14,8 +14,8 @@
 // sorted.
 
 // DUMP:      "executions":1,"func":"gemv_resident_weight",{{.*}}"offloaded":true,{{.*}}"profitable":true,{{.*}}"requested":false,"static_bytes":268435456,
-// DUMP-NEXT: "func":"gemv_streamed_weight",{{.*}}"offloaded":false,{{.*}}"reason":"no static operand
-// DUMP-NEXT: "func":"gemv_streamed_weight_slow_host",{{.*}}"offloaded":true,
+// DUMP-NEXT: "func":"gemv_streamed_weight",{{.*}}"offloaded":true,
+// DUMP-NEXT: "func":"gemv_streamed_weight_fast_host",{{.*}}"offloaded":false,{{.*}}"reason":"no static operand
 // DUMP-NEXT: "func":"va",{{.*}}"offloaded":false,
 // DUMP-NEXT: "func":"va_forced",{{.*}}"offloaded":true,{{.*}}"profitable":false,{{.*}}"requested":true,
 // DUMP-NEXT: "func":"dynamic_shape",{{.*}}"offloaded":true,{{.*}}"unknown":true,
@@ -48,18 +48,18 @@ func.func @gemv_resident_weight(%A: tensor<8192x8192xi32> {cinm.static},
 
 // The same gemv with the matrix streamed in. Nothing to amortize, and the
 // result is 32 KB, so the verdict rests on scatter against the host's DRAM
-// path alone -- and the host wins it: 11.7 ms to stream the matrix at the
-// 23 GB/s this file's host states against 15.3 ms to scatter it. Streaming an operand in
-// to use it once is what the array is worst at; see @va.
+// path alone -- and the array narrowly wins it: 11.2 ms to scatter the matrix
+// to 2560 DPUs (about 24 GB/s by the fit) against 11.7 ms to stream it at the
+// 23 GB/s this file's host states. A margin of 4%, so this pins which side
+// of the crossover the model puts this host on.
 
 // OPEN-LABEL: @gemv_streamed_weight
 // OPEN: cinm.compute
 // GATED-LABEL: @gemv_streamed_weight
-// GATED-NOT: cinm.compute
+// GATED: cinm.compute
 func.func @gemv_streamed_weight(%A: tensor<8192x8192xi32>,
                                 %x: tensor<8192xi32>) -> tensor<8192xi32>
   attributes {cinm.available_platforms = [#upmem]} {
-  // expected-remark @below {{not offloaded: no static operand}}
   %y = cinm.op.gemv %A, %x : tensor<8192x8192xi32>, tensor<8192xi32> -> tensor<8192xi32>
   return %y : tensor<8192xi32>
 }
@@ -68,20 +68,23 @@ func.func @gemv_streamed_weight(%A: tensor<8192x8192xi32>,
 
 #upmem = #upmem.platform<type = v1A, dpus = 2560, tasklets = 24>
 
-// The same streamed gemv on a host that declares the slower DRAM path the
-// model assumed before it was measured. The verdict turns on that number
-// alone -- below 20 GB/s the scatter wins and the op is offloaded -- so
-// this pins both the sensitivity and the fact that the host description is
-// read from the function's platform list. An entry for the host there is
-// not itself a candidate for offloading.
+// The same streamed gemv on a host that declares a faster DRAM path. The
+// verdict turns on that number alone -- above about 24 GB/s the host streams
+// the matrix faster than it can be scattered (8.9 ms at 30 GB/s against
+// 11.2 ms), and the op stays on the host -- so this pins both the
+// sensitivity and the fact that the host description is read from the
+// function's platform list. An entry for the host there is not itself a
+// candidate for offloading. Streaming an operand in to use it once is what
+// the array is worst at; see @va.
 
-// OPEN-LABEL: @gemv_streamed_weight_slow_host
+// OPEN-LABEL: @gemv_streamed_weight_fast_host
 // OPEN: cinm.compute
-// GATED-LABEL: @gemv_streamed_weight_slow_host
-// GATED: cinm.compute
-func.func @gemv_streamed_weight_slow_host(%A: tensor<8192x8192xi32>,
+// GATED-LABEL: @gemv_streamed_weight_fast_host
+// GATED-NOT: cinm.compute
+func.func @gemv_streamed_weight_fast_host(%A: tensor<8192x8192xi32>,
                                           %x: tensor<8192xi32>) -> tensor<8192xi32>
-  attributes {cinm.available_platforms = [#cinm.host_platform<ops_per_second = 2.1e12, dram_bytes_per_second = 1.5e10, scalar_op_ns = 3.0, vector_op_ns = 0.5, vector_bytes = 64, stream_bytes_per_second = 10.8e9, copy_bytes_per_second = 0.63e9>, #upmem]} {
+  attributes {cinm.available_platforms = [#cinm.host_platform<ops_per_second = 2.1e12, dram_bytes_per_second = 3.0e10, scalar_op_ns = 3.0, vector_op_ns = 0.5, vector_bytes = 64, stream_bytes_per_second = 10.8e9, copy_bytes_per_second = 0.63e9>, #upmem]} {
+  // expected-remark @below {{not offloaded: no static operand}}
   %y = cinm.op.gemv %A, %x : tensor<8192x8192xi32>, tensor<8192xi32> -> tensor<8192xi32>
   return %y : tensor<8192xi32>
 }
@@ -93,7 +96,8 @@ func.func @gemv_streamed_weight_slow_host(%A: tensor<8192x8192xi32>,
 // Vector add: pure traffic, no reuse, no resident operand, and a result as
 // large as each input, so the gather -- the slow direction -- is paid in
 // full. This is `va`, and rejecting it is the model agreeing with what PrIM
-// measured.
+// measured -- though only just: 8.75 ms on the host against 8.79 ms on the
+// array, so a refit of the transfer model can flip it.
 
 // OPEN-LABEL: @va
 // OPEN: cinm.compute

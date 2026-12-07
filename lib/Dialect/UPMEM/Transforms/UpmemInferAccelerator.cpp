@@ -836,10 +836,15 @@ struct UpmemInferencePlugin : cinm::InferencePlugin {
     // never competes, so the space starts at one rank's worth of DPUs
     // rather than spending the sample and the search's budget on
     // configurations that only differ in how much of the device they waste.
-    constexpr int64_t kMinDpus = 64;
+    // That quantum is the allocation granularity (64 by default, a rank),
+    // the same one graph allocation builds its menu of DPU counts from: a
+    // fixed floor of its own would reject the menu's smaller values whenever
+    // the granularity is set below it.
+    const int64_t minDpus =
+        std::max<int64_t>(1, opts.inference.allocationGranularity);
     dpusVar_ = opts.fixedDpus > 0
                    ? b.intRange("dpus", opts.fixedDpus, opts.fixedDpus)
-                   : b.intRange("dpus", std::min(kMinDpus, maxDpus), maxDpus);
+                   : b.intRange("dpus", std::min(minDpus, maxDpus), maxDpus);
     b.describe("dpus", "number of DPUs the workgroup spans (ATiM: product of "
                        "blockIdx extents)");
     taskletsVar_ =
